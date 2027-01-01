@@ -787,8 +787,7 @@ fn spawn_request(
     }
 }
 
-impl crate::game::ClientGame<'_> {
-    /// The last /ai exchanges as prompt text for /build (empty when there are none).
+/// The last /ai exchanges as prompt text for /build (empty when there are none).
 pub(super) fn chat_history_text() -> String {
     let chat = chat().lock().unwrap();
     if chat.history.is_empty() {
@@ -810,7 +809,9 @@ pub(in crate::game) fn forget_world() {
     super::deepseek_build::forget_builds();
 }
 
-/// A chat line for the chat history, `Client` so it reads as the client's own.
+
+impl crate::game::ClientGame<'_> {
+    /// A chat line for the chat history, `Client` so it reads as the client's own.
     pub(super) fn deepseek_say(&mut self, text: Text) {
         let focused = self.client.screen == Screen::Chat;
         self.client.chat_ui.chat.add(
@@ -1063,10 +1064,10 @@ pub(in crate::game) fn forget_world() {
         if !numbers.is_empty() {
             radius = numbers[0].clamp(1, 128);
             if let Some(value) = numbers.get(1) {
-                down = value.clamp(0, 32);
+                down = (*value).clamp(0, 32);
             }
             if let Some(value) = numbers.get(2) {
-                up = value.clamp(0, 64);
+                up = (*value).clamp(0, 64);
             }
         }
         let mut error = None;
